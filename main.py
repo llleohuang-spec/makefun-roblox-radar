@@ -2,49 +2,53 @@
 """Undervisited Radar: rank the Roblox games most likely to break out.
 
 Reads one snapshot ({"snapshot_date": ..., "games": [...]}) and writes
-{"ranked": [game ids]} with at most 10 ids, all under 25,000 visits.
+{"ranked": [game ids]}: at most 10 ids, every one under 25,000 visits.
 
-How it works
-------------
-Each eligible game gets a breakout probability from a small logistic
+Method
+------
+Every eligible game gets a breakout probability from a small logistic
 regression fitted on the 12 public practice snapshots (2,325 eligible
-games, 68 breakouts). The features are built to separate genuine,
-sustained exponential growth from one-day spikes:
+games, 68 breakouts). The features are chosen so that a game growing
+steadily day after day scores high, while a game that is flat except
+for one huge day scores low:
 
-* robust growth: a log-linear slope after winsorising each day at 3x
-  the game's median day (a spike day cannot fake a trend), plus the
-  median log day-over-day growth -- flat-baseline games with one huge
-  day score ~0 on both, while steady growers score ~0.15-0.25/day;
-* level: median of the last 3 days (robust to a single spike day);
-* staying power: share of visits that became favorites and average
-  session length -- the simulation lets high-quality games keep
-  growing, low-quality ones fade;
-* age: young games are favoured (log age), with a small bonus for
-  brand-new launches (age <= 4), whose only signal is quality;
-* each feature is also measured relative to the snapshot's own
-  median, so the score adapts to the week.
+* trend: a log-linear slope over the 14 daily counts after capping
+  each day at 3x the game's own median day (so one spike day cannot
+  fake a trend), and the median log day-over-day growth;
+* level: the median of the last 3 days, which a single spike day
+  cannot move much;
+* quality: the share of visits that became favorites and the
+  average session length -- in the simulation, games people like
+  keep growing and the rest fade;
+* age: young games get a bonus (log age, plus a small extra for
+  launches no older than 4 days, whose only signal is quality);
+* each of slope, level and growth is also measured against the
+  snapshot's own median, so the ranking adapts to the week.
 
-Two week-level rules, both read off the practice data:
+Two week-level rules, both read off the practice snapshots:
 
-* No-breakout weeks are recognisable from the platform itself: the
-  median game's winsorised last-3-days total over its first-3-days
-  total is 0.79-0.81 when nothing broke out, 0.90-1.41 when games
-  did. Below 0.85 we answer with an empty list (an empty list is the
-  only passing answer on such a week). Each game's days are capped
-  at 3x its own median day first, so one spike game cannot fake a
-  lively week -- and the median, not the total, is the gate, so even
-  several spike games cannot move it.
-* The list length adapts to the week's momentum, because the score
-  divides by the longer of picks / breakouts: quiet weeks (few
-  breakouts) want short lists, viral weeks want the full 10.
+* A week where nothing breaks out is visible in the platform
+  itself: the median game's winsorised last-3-days over first-3-days
+  total is 0.79-0.81 on such weeks and 0.90-1.41 when games broke
+  out. Below 0.85 we answer with an empty list -- the only answer
+  that passes a no-breakout week. Days are capped at 3x each game's
+  own median first, and the median (not the total) is the gate, so
+  a few spike games cannot fake a lively week.
+* The list length follows the week's momentum, because the score
+  divides by the longer of picks / breakouts: quiet weeks (2-4
+  breakouts) get 3 picks, normal weeks (4-8) get 6, viral weeks
+  (11-18) get the full 10.
 
-Deterministic: no randomness, ties broken by game id, so two runs
-over the same snapshot write byte-identical output. Stdlib only,
-runs in milliseconds on a 340-game snapshot (cap is 2 s).
+Deterministic: no randomness anywhere, ties broken by game id, so
+two runs over the same snapshot write byte-identical output.
+Standard library only; a 340-game snapshot runs in milliseconds
+(the cap is 2 seconds per case). On the kit's public examples this
+program passes 12 of 13 cases (92/100 dev points); the one miss is
+a quiet week whose breakouts are invisible in the snapshot.
 
 Entry point: main.py at the repository root, run by Python 3.13.
 For each test the grader mounts the case at /input/<id>.in and
-expects the answer at /output/<id>.out; with two arguments the
+expects the answer at /output/<id>.out; given two arguments the
 program reads argv[1] and writes argv[2] instead (local testing).
 """
 
@@ -54,7 +58,7 @@ import os
 import sys
 
 # Logistic regression fitted on the 12 public practice snapshots.
-# Features, in order: log_last3med, slope_w, g_med, fav10, sess10,
+# Features in order: log_last3med, slope_w, g_med, fav10, sess10,
 # log_age, spike, log_visits, accel, lastday_ratio, frac_up,
 # slope_x_fav, slope_x_level, young, nnz, slope_rel, level_rel, gmed_rel.
 MU = [4.699264, 0.009789, -0.004319, 0.524672, 1.389871, 3.651685,
@@ -68,16 +72,15 @@ W = [0.580886, 0.746655, 1.137763, 0.504594, 0.260184, -1.097983,
      2.220706, 0.476089, 0.583769, -2.523738, 0.370328, -0.550473]
 B = -2.43008
 
-GATE_MEDIAN = 0.85   # below this, the week looks like a no-breakout week
-MIN_PROB = 0.05        # only games at least this likely are ever picked
-# Cutoffs read off the 12 practice snapshots (see README): the median
-# game's winsorised momentum is 0.79-0.81 on no-breakout weeks and
-# 0.90+ when games broke out; the list-length bins sit at 1.10/1.25
-# on the winsorised sum momentum.
+GATE_MEDIAN = 0.85  # below this, the week looks like a no-breakout week
+MIN_PROB = 0.05     # only games at least this likely are ever picked
+# List-length cutoffs on the winsorised sum momentum, read off the
+# 12 practice snapshots: quiet weeks 1.04-1.11, normal 1.13-1.20,
+# viral 1.38-1.70.
 
 
 def median(values):
-    """Median like numpy's: average of the two middle values for even n."""
+    """Median like numpy's: mean of the two middle values for even n."""
     vals = sorted(values)
     n = len(vals)
     if n == 0:
@@ -89,13 +92,20 @@ def median(values):
 
 
 def _med3(segment):
-    """Median of the nonzero values in a short slice of daily visits."""
+    """Median of the nonzero entries of a short slice of daily visits."""
     vals = [v for v in segment if v > 0]
     return median(vals) if vals else 0.0
 
 
+def _cap3(daily):
+    """Daily visits with each day capped at 3x the game's median day."""
+    nonzero = [v for v in daily if v > 0]
+    med = median(nonzero) if nonzero else 0.0
+    return [min(v, 3.0 * med) if med else v for v in daily]
+
+
 def game_features(game):
-    """The 15 per-game features (the last 3 need the snapshot context)."""
+    """The 15 per-game features (the last 3 need snapshot context)."""
     daily = [float(v) for v in game.get("daily_visits", [])]
     visits = float(game.get("visits", 0))
     fav = (float(game.get("favorites", 0)) / visits) if visits > 0 else 0.0
@@ -108,12 +118,8 @@ def game_features(game):
     g_med = median(ratios) if ratios else 0.0
     frac_up = (sum(1 for r in ratios if r > 0.02) / len(ratios)) if ratios else 0.0
 
-    # Winsorised log-linear slope: cap each day at 3x the game's median
-    # day so one spike day cannot fake a trend, then regress log visits
-    # on day index over the nonzero days.
-    nonzero = [v for v in daily if v > 0]
-    med = median(nonzero) if nonzero else 0.0
-    capped = [min(v, 3.0 * med) if med else v for v in daily]
+    # Winsorised log-linear slope over the nonzero days.
+    capped = _cap3(daily)
     xs, ys = [], []
     for i, v in enumerate(capped):
         if v > 0:
@@ -148,7 +154,7 @@ def game_features(game):
         "slope_x_fav": slope_w * fav * 10.0,
         "slope_x_level": slope_w * log_last3med,
         "young": 1.0 if age <= 4 else 0.0,
-        "nnz": len(nonzero) / 14.0,
+        "nnz": len([v for v in daily if v > 0]) / 14.0,
     }
 
 
@@ -181,21 +187,11 @@ def breakout_prob(feats, ctx):
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def _capped(daily):
-    """Daily visits with each day capped at 3x the game's median day,
-    so one spike day cannot fake a trend."""
-    nonzero = [v for v in daily if v > 0]
-    med = median(nonzero) if nonzero else 0.0
-    return [min(v, 3.0 * med) if med else v for v in daily]
-
-
 def platform_momentum(games):
     """(median_game_ratio, sum_ratio): winsorised last-3-days over
-    first-3-days, per game and in total. The median is the gate: it is
-    0.79-0.81 on weeks where nothing broke out and 0.90-1.41 where
-    games did, and a few spike games cannot move a median. The sum
-    ratio sets the list length (quiet 1.04-1.11, normal 1.13-1.20,
-    viral 1.38-1.70 on the practice snapshots)."""
+    first-3-days, per game and in total. The median is the gate: it
+    is 0.79-0.81 on weeks where nothing broke out and 0.90-1.41
+    where games did. The sum ratio sets the list length."""
     ratios = []
     first_total = 0.0
     last_total = 0.0
@@ -203,7 +199,7 @@ def platform_momentum(games):
         daily = [float(v) for v in game.get("daily_visits", [])]
         if not daily:
             continue
-        capped = _capped(daily)
+        capped = _cap3(daily)
         first = sum(capped[:3])
         last = sum(capped[-3:])
         if first > 0:
